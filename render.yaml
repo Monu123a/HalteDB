@@ -25,6 +25,12 @@ services:
         sync: false
       - key: ALLOWED_ORIGINS
         sync: false
+      - key: HALTE_NEXT_API_URL
+        value: https://halte.in
+      - key: DASHBOARD_API_KEY
+        sync: false
+      - key: WEBSITE_ORDERS_SYNC_LOOKBACK_DAYS
+        value: "30"
       - key: APP_ENV
         value: production
       - key: LOG_LEVEL

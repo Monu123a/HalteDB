@@ -205,6 +205,7 @@ async def sync_status(session: AsyncSession = Depends(get_db)):
         "last_orders_sync": meta.last_orders_sync.isoformat() if meta.last_orders_sync else None,
         "last_inventory_sync": meta.last_inventory_sync.isoformat() if meta.last_inventory_sync else None,
         "last_website_orders_sync": meta.last_website_orders_sync.isoformat() if meta.last_website_orders_sync else None,
+        "last_website_orders_error": meta.last_website_orders_error,
         "last_inbound_shipments_sync": meta.last_inbound_shipments_sync.isoformat() if meta.last_inbound_shipments_sync else None,
         "last_inbound_shipments_error": meta.last_inbound_shipments_error,
     }

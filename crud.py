@@ -8,15 +8,15 @@ from datetime import datetime, timezone
 logger = logging.getLogger("haltedb")
 
 
-def _is_missing_inbound_sync_meta_column_error(exc: Exception) -> bool:
-    """Detect deployments where the inbound sync metadata migration has not run yet."""
+def _is_missing_sync_meta_column_error(exc: Exception, column_prefix: str) -> bool:
+    """Detect deployments where a newer sync_meta migration has not run yet."""
     sqlstate = getattr(getattr(exc, "orig", None), "sqlstate", None)
     if sqlstate == "42703":
         return True
 
     message = str(exc)
     return (
-        "last_inbound_shipments_" in message
+        column_prefix in message
         and ("does not exist" in message or "UndefinedColumn" in message)
     )
 
@@ -271,7 +271,7 @@ async def get_sync_meta(session: AsyncSession) -> SyncMeta:
         meta.last_inbound_shipments_sync = inbound_row["last_inbound_shipments_sync"]
         meta.last_inbound_shipments_error = inbound_row["last_inbound_shipments_error"]
     except Exception as exc:
-        if not _is_missing_inbound_sync_meta_column_error(exc):
+        if not _is_missing_sync_meta_column_error(exc, "last_inbound_shipments_"):
             raise
         await session.rollback()
         meta.last_inbound_shipments_sync = None
@@ -280,7 +280,7 @@ async def get_sync_meta(session: AsyncSession) -> SyncMeta:
             "Inbound sync metadata columns are missing; run alembic upgrade head "
             "to enable inbound sync status fields."
         )
-        
+
     try:
         website_result = await session.execute(text("""
             SELECT last_website_orders_sync
@@ -289,9 +289,20 @@ async def get_sync_meta(session: AsyncSession) -> SyncMeta:
         """))
         website_row = website_result.mappings().one()
         meta.last_website_orders_sync = website_row["last_website_orders_sync"]
-    except Exception as exc:
+    except Exception:
         await session.rollback()
         meta.last_website_orders_sync = None
+
+    try:
+        website_err_result = await session.execute(text("""
+            SELECT last_website_orders_error
+            FROM sync_meta
+            WHERE id = 1
+        """))
+        meta.last_website_orders_error = website_err_result.mappings().one()["last_website_orders_error"]
+    except Exception:
+        await session.rollback()
+        meta.last_website_orders_error = None
 
     return meta
 
@@ -306,16 +317,53 @@ async def update_orders_sync_time(session: AsyncSession, sync_time: datetime):
 
 
 async def update_website_orders_sync_time(session: AsyncSession, sync_time: datetime):
-    """Update the last_website_orders_sync timestamp."""
+    """Update the last_website_orders_sync timestamp and clear any recorded error."""
+    await session.execute(text("INSERT INTO sync_meta (id) VALUES (1) ON CONFLICT (id) DO NOTHING"))
     try:
         await session.execute(
-            text("UPDATE sync_meta SET last_website_orders_sync = :t WHERE id = 1"),
+            text("""
+                UPDATE sync_meta
+                SET last_website_orders_sync = :t,
+                    last_website_orders_error = NULL
+                WHERE id = 1
+            """),
             {"t": sync_time}
         )
         await session.commit()
     except Exception as exc:
         await session.rollback()
+        if _is_missing_sync_meta_column_error(exc, "last_website_orders_error"):
+            try:
+                await session.execute(
+                    text("UPDATE sync_meta SET last_website_orders_sync = :t WHERE id = 1"),
+                    {"t": sync_time}
+                )
+                await session.commit()
+                return
+            except Exception as inner_exc:
+                await session.rollback()
+                logger.warning(f"Could not update last_website_orders_sync: {inner_exc}")
+                return
         logger.warning(f"Could not update last_website_orders_sync: {exc}")
+
+
+async def update_website_orders_sync_error(session: AsyncSession, error: str):
+    """Persist why website order syncing failed so the dashboard can surface it."""
+    await session.execute(text("INSERT INTO sync_meta (id) VALUES (1) ON CONFLICT (id) DO NOTHING"))
+    try:
+        await session.execute(
+            text("""
+                UPDATE sync_meta
+                SET last_website_orders_error = :error
+                WHERE id = 1
+            """),
+            {"error": (error or "Unknown website orders sync error")[:1000]},
+        )
+        await session.commit()
+    except Exception as exc:
+        await session.rollback()
+        if not _is_missing_sync_meta_column_error(exc, "last_website_orders_error"):
+            logger.warning(f"Could not update last_website_orders_error: {exc}")
 
 
 async def update_inventory_sync_time(session: AsyncSession, sync_time: datetime):
@@ -342,7 +390,7 @@ async def update_inbound_shipments_sync_time(session: AsyncSession, sync_time: d
         )
         await session.commit()
     except Exception as exc:
-        if not _is_missing_inbound_sync_meta_column_error(exc):
+        if not _is_missing_sync_meta_column_error(exc, "last_inbound_shipments_"):
             raise
         await session.rollback()
         logger.warning(
@@ -365,7 +413,7 @@ async def update_inbound_shipments_sync_error(session: AsyncSession, error: str)
         )
         await session.commit()
     except Exception as exc:
-        if not _is_missing_inbound_sync_meta_column_error(exc):
+        if not _is_missing_sync_meta_column_error(exc, "last_inbound_shipments_"):
             raise
         await session.rollback()
         logger.warning(

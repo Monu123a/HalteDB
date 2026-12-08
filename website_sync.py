@@ -3,11 +3,18 @@ import logging
 from datetime import datetime, timezone
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
-from crud import upsert_orders_batch, update_website_orders_sync_time
+from crud import (
+    get_sync_meta,
+    upsert_orders_batch,
+    update_website_orders_sync_time,
+    update_website_orders_sync_error,
+)
 
 logger = logging.getLogger("haltedb")
 
 UPSERT_CHUNK_SIZE = 50
+DEFAULT_LOOKBACK_DAYS = 30
+MAX_CATCHUP_LOOKBACK_DAYS = 3650
 
 
 def _clean_optional_str(value: object) -> str | None:
@@ -29,6 +36,23 @@ def _parse_order_time(raw_time: object) -> datetime | None:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt
+
+
+def compute_catchup_lookback_days(
+    configured_days: int,
+    last_sync: datetime | None,
+    now: datetime | None = None,
+) -> tuple[bool, int]:
+    """Expand lookback window automatically so prolonged sync gaps still recover."""
+    base_days = max(1, configured_days)
+    if last_sync is None:
+        return True, base_days
+
+    ref_now = now or datetime.now(timezone.utc)
+    if last_sync.tzinfo is None:
+        last_sync = last_sync.replace(tzinfo=timezone.utc)
+    elapsed_days = max(0, int((ref_now - last_sync).total_seconds() // 86400) + 2)
+    return False, min(MAX_CATCHUP_LOOKBACK_DAYS, max(base_days, elapsed_days))
 
 
 def _build_order_record(order: dict) -> dict | None:
@@ -100,21 +124,41 @@ async def _upsert_with_fallback(session: AsyncSession, batch: list[dict]) -> int
 async def run_website_orders_sync(session: AsyncSession, sync_all: bool = False):
     logger.info(f"Starting Website Orders Sync (sync_all={sync_all})")
 
-    api_url = os.getenv("HALTE_NEXT_API_URL", "https://halte.in")
-    api_key = os.getenv("HALTE_NEXT_API_KEY") or os.getenv("DASHBOARD_API_KEY")
-    lookback_days = os.getenv("WEBSITE_ORDERS_SYNC_LOOKBACK_DAYS", "30")
+    api_url = (os.getenv("HALTE_NEXT_API_URL") or "https://halte.in").strip().strip("\"'")
+    api_key = (
+        os.getenv("HALTE_NEXT_API_KEY")
+        or os.getenv("DASHBOARD_API_KEY")
+        or os.getenv("HALTE_WEBSITE_API_KEY")
+        or ""
+    ).strip().strip("\"'")
+
+    try:
+        configured_days = int(os.getenv("WEBSITE_ORDERS_SYNC_LOOKBACK_DAYS", str(DEFAULT_LOOKBACK_DAYS)))
+    except ValueError:
+        configured_days = DEFAULT_LOOKBACK_DAYS
 
     if not api_key:
-        logger.error("Missing HALTE_NEXT_API_KEY or DASHBOARD_API_KEY")
+        msg = "Missing HALTE_NEXT_API_KEY or DASHBOARD_API_KEY in backend env"
+        logger.error(msg)
+        await update_website_orders_sync_error(session, msg)
         return False
 
     try:
+        meta = await get_sync_meta(session)
+        auto_sync_all, lookback_days = compute_catchup_lookback_days(
+            configured_days, meta.last_website_orders_sync
+        )
+        effective_sync_all = sync_all or auto_sync_all
+
         url = f"{api_url.rstrip('/')}/api/haltedb/orders"
-        params = {"sync_all": "true" if sync_all else "false", "lookback_days": lookback_days}
+        params = {
+            "sync_all": "true" if effective_sync_all else "false",
+            "lookback_days": str(lookback_days),
+        }
         headers = {"x-api-key": api_key}
 
-        async with httpx.AsyncClient() as client:
-            resp = await client.get(url, params=params, headers=headers, timeout=30.0)
+        async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
+            resp = await client.get(url, params=params, headers=headers)
             resp.raise_for_status()
             website_orders = resp.json()
 
@@ -133,18 +177,34 @@ async def run_website_orders_sync(session: AsyncSession, sync_all: bool = False)
                 logger.error(f"Error processing website order {o.get('order_id')}: {e}")
 
         if not batch:
-            logger.warning("Website orders response contained no valid records to sync.")
+            msg = f"Website orders endpoint returned {len(website_orders)} rows but none were valid"
+            logger.warning(msg)
+            await update_website_orders_sync_error(session, msg)
             return False
 
         synced_count = await _upsert_with_fallback(session, batch)
         if synced_count == 0:
-            logger.error("Website orders sync wrote 0 of %d records.", len(batch))
+            msg = f"Website orders sync wrote 0 of {len(batch)} records to database"
+            logger.error(msg)
+            await update_website_orders_sync_error(session, msg)
             return False
 
         await update_website_orders_sync_time(session, datetime.now(timezone.utc))
-        logger.info(f"Successfully synced {synced_count}/{len(batch)} website order items.")
+        if synced_count < len(batch):
+            await update_website_orders_sync_error(
+                session,
+                f"Partial sync: saved {synced_count}/{len(batch)} website order items",
+            )
+        logger.info(f"Successfully synced {synced_count}/{len(batch)} website order items (lookback={lookback_days}d).")
         return synced_count == len(batch)
 
+    except httpx.HTTPStatusError as e:
+        msg = f"HTTP {e.response.status_code} from {e.request.url.host}: {e.response.text[:200]}"
+        logger.error("Website orders sync failed: %s", msg)
+        await update_website_orders_sync_error(session, msg)
+        return False
     except Exception as e:
+        msg = f"{type(e).__name__}: {e}"
         logger.error(f"Failed to sync website orders: {e}", exc_info=True)
+        await update_website_orders_sync_error(session, msg)
         return False
