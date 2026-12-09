@@ -45,6 +45,53 @@ interface NormalizedWebsiteOrderRow {
   shipPostalCode: string | null;
 }
 
+function extractOrderRows(payload: unknown): RawWebsiteOrder[] {
+  let current: unknown = payload;
+  if (typeof current === "string") {
+    const trimmed = current.trim();
+    if (!trimmed) return [];
+    try {
+      current = JSON.parse(trimmed);
+    } catch {
+      throw new Error(`Website API returned plain string instead of JSON list: ${trimmed.slice(0, 300)}`);
+    }
+  }
+
+  if (current && typeof current === "object" && !Array.isArray(current)) {
+    const record = current as Record<string, unknown>;
+    for (const key of ["orders", "data", "items", "results", "rows"]) {
+      if (Array.isArray(record[key])) {
+        current = record[key];
+        break;
+      }
+    }
+    if (!Array.isArray(current)) {
+      const keys = Object.keys(record).slice(0, 10).join(", ");
+      throw new Error(`Website API returned object without orders list (keys=[${keys}]): ${JSON.stringify(record).slice(0, 300)}`);
+    }
+  }
+
+  if (!Array.isArray(current)) {
+    throw new Error(`Website API returned unexpected payload (${typeof current}): ${String(current).slice(0, 300)}`);
+  }
+
+  const rows: RawWebsiteOrder[] = [];
+  for (const item of current) {
+    let entry: unknown = item;
+    if (typeof entry === "string") {
+      try {
+        entry = JSON.parse(entry);
+      } catch {
+        continue;
+      }
+    }
+    if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+      rows.push(entry as RawWebsiteOrder);
+    }
+  }
+  return rows;
+}
+
 function cleanStr(val: unknown): string | null {
   if (val === null || val === undefined) return null;
   const s = String(val).trim();
@@ -218,8 +265,9 @@ export async function syncWebsiteOrdersDirect(): Promise<WebsiteSyncResult> {
       return { ok: false, synced: 0, totalFetched: 0, lookbackDays, error: msg };
     }
 
-    const rawRows = (await upstream.json()) as RawWebsiteOrder[];
-    if (!Array.isArray(rawRows) || rawRows.length === 0) {
+    const rawPayload = (await upstream.json()) as unknown;
+    const rawRows = extractOrderRows(rawPayload);
+    if (rawRows.length === 0) {
       await recordWebsiteSyncSuccess();
       return { ok: true, synced: 0, totalFetched: 0, lookbackDays, error: null };
     }

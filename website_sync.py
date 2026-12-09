@@ -1,4 +1,5 @@
 import os
+import json
 import logging
 from datetime import datetime, timezone
 import httpx
@@ -22,6 +23,45 @@ def _clean_optional_str(value: object) -> str | None:
         return None
     cleaned = str(value).strip()
     return cleaned or None
+
+
+def _extract_order_rows(payload: object) -> list[dict]:
+    """Normalize the response payload from halte.in/api/haltedb/orders into a list of dicts."""
+    if isinstance(payload, str):
+        stripped = payload.strip()
+        if not stripped:
+            return []
+        try:
+            payload = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Website API returned plain string instead of JSON list: {stripped[:300]}") from exc
+
+    if isinstance(payload, dict):
+        for key in ("orders", "data", "items", "results", "rows"):
+            candidate = payload.get(key)
+            if isinstance(candidate, list):
+                payload = candidate
+                break
+        else:
+            keys = list(payload.keys())[:10]
+            raise ValueError(f"Website API returned dict without orders list (keys={keys}): {str(payload)[:300]}")
+
+    if not isinstance(payload, list):
+        raise ValueError(f"Website API returned {type(payload).__name__} instead of list: {str(payload)[:300]}")
+
+    rows: list[dict] = []
+    for item in payload:
+        if isinstance(item, str):
+            try:
+                item = json.loads(item)
+            except json.JSONDecodeError:
+                logger.warning("Skipping non-JSON string element in website orders payload: %r", item[:120])
+                continue
+        if isinstance(item, dict):
+            rows.append(item)
+        else:
+            logger.warning("Skipping non-dict element (%s) in website orders payload", type(item).__name__)
+    return rows
 
 
 def _parse_order_time(raw_time: object) -> datetime | None:
@@ -160,8 +200,9 @@ async def run_website_orders_sync(session: AsyncSession, sync_all: bool = False)
         async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
             resp = await client.get(url, params=params, headers=headers)
             resp.raise_for_status()
-            website_orders = resp.json()
+            raw_payload = resp.json()
 
+        website_orders = _extract_order_rows(raw_payload)
         if not website_orders:
             logger.info("No website orders found to sync.")
             await update_website_orders_sync_time(session, datetime.now(timezone.utc))
@@ -174,7 +215,8 @@ async def run_website_orders_sync(session: AsyncSession, sync_all: bool = False)
                 if record is not None:
                     batch.append(record)
             except Exception as e:
-                logger.error(f"Error processing website order {o.get('order_id')}: {e}")
+                order_id = o.get("order_id") if isinstance(o, dict) else repr(o)[:80]
+                logger.error(f"Error processing website order {order_id}: {e}")
 
         if not batch:
             msg = f"Website orders endpoint returned {len(website_orders)} rows but none were valid"
