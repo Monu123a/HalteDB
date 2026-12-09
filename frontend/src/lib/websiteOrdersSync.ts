@@ -22,15 +22,29 @@ export interface SyncStatusSnapshot {
 }
 
 interface RawWebsiteOrder {
+  id?: string | number | null;
   order_id?: string | number | null;
+  orderId?: string | number | null;
+  order_number?: string | number | null;
   order_time?: string | null;
+  created_at?: string | null;
+  createdAt?: string | null;
   order_state?: string | null;
+  status?: string | null;
   sku?: string | null;
+  product_sku?: string | null;
+  sku_code?: string | null;
   quantity?: number | string | null;
   price_at_purchase?: number | string | null;
+  unit_price?: number | string | null;
+  price?: number | string | null;
+  total_amount?: number | string | null;
   ship_city?: string | null;
   ship_state?: string | null;
   ship_postal_code?: string | null;
+  items?: RawWebsiteOrder[] | null;
+  order_items?: RawWebsiteOrder[] | null;
+  line_items?: RawWebsiteOrder[] | null;
 }
 
 interface NormalizedWebsiteOrderRow {
@@ -99,22 +113,25 @@ function cleanStr(val: unknown): string | null {
 }
 
 function normalizeWebsiteOrder(raw: RawWebsiteOrder): NormalizedWebsiteOrderRow | null {
-  const orderId = cleanStr(raw.order_id);
-  const sku = cleanStr(raw.sku);
-  const rawTime = cleanStr(raw.order_time);
+  const orderId = cleanStr(raw.order_id ?? raw.id ?? raw.orderId ?? raw.order_number);
+  const sku = cleanStr(raw.sku ?? raw.product_sku ?? raw.sku_code);
+  const rawTime = cleanStr(raw.order_time ?? raw.created_at ?? raw.createdAt);
   if (!orderId || !sku || !rawTime) return null;
 
   const parsed = new Date(rawTime);
   if (Number.isNaN(parsed.getTime())) return null;
 
   const quantity = Number.parseInt(String(raw.quantity ?? 0), 10) || 0;
-  const unitPrice = Number.parseFloat(String(raw.price_at_purchase ?? 0)) || 0;
-  const itemPrice = Math.round(unitPrice * (quantity > 0 ? quantity : 1) * 100) / 100;
+  const unitPrice = Number.parseFloat(String(raw.price_at_purchase ?? raw.unit_price ?? raw.price ?? 0)) || 0;
+  const totalAmount = Number.parseFloat(String(raw.total_amount ?? 0)) || 0;
+  const itemPrice = unitPrice === 0 && totalAmount > 0
+    ? Math.round(totalAmount * 100) / 100
+    : Math.round(unitPrice * (quantity > 0 ? quantity : 1) * 100) / 100;
 
   return {
-    amazonOrderId: `HN-${orderId}`,
+    amazonOrderId: orderId.startsWith("HN-") ? orderId : `HN-${orderId}`,
     purchaseDate: parsed.toISOString(),
-    orderStatus: cleanStr(raw.order_state),
+    orderStatus: cleanStr(raw.order_state ?? raw.status),
     sku,
     quantity,
     itemPrice,
@@ -122,6 +139,24 @@ function normalizeWebsiteOrder(raw: RawWebsiteOrder): NormalizedWebsiteOrderRow 
     shipState: cleanStr(raw.ship_state),
     shipPostalCode: cleanStr(raw.ship_postal_code),
   };
+}
+
+function expandNestedOrderRows(rows: RawWebsiteOrder[]): RawWebsiteOrder[] {
+  const out: RawWebsiteOrder[] = [];
+  for (const row of rows) {
+    const hasSku = Boolean(cleanStr(row.sku ?? row.product_sku ?? row.sku_code));
+    const nested = !hasSku ? (row.items || row.order_items || row.line_items) : null;
+    if (Array.isArray(nested) && nested.length > 0) {
+      for (const item of nested) {
+        if (item && typeof item === "object") {
+          out.push({ ...row, ...item });
+        }
+      }
+    } else {
+      out.push(row);
+    }
+  }
+  return out;
 }
 
 function isUndefinedColumnError(err: unknown): boolean {
@@ -266,7 +301,7 @@ export async function syncWebsiteOrdersDirect(): Promise<WebsiteSyncResult> {
     }
 
     const rawPayload = (await upstream.json()) as unknown;
-    const rawRows = extractOrderRows(rawPayload);
+    const rawRows = expandNestedOrderRows(extractOrderRows(rawPayload));
     if (rawRows.length === 0) {
       await recordWebsiteSyncSuccess();
       return { ok: true, synced: 0, totalFetched: 0, lookbackDays, error: null };
@@ -280,7 +315,8 @@ export async function syncWebsiteOrdersDirect(): Promise<WebsiteSyncResult> {
     }
     const rows = Array.from(deduped.values());
     if (rows.length === 0) {
-      const msg = `Website endpoint returned ${rawRows.length} rows but none were valid`;
+      const sampleKeys = Object.keys(rawRows[0] || {}).slice(0, 12).join(", ");
+      const msg = `0/${rawRows.length} valid website rows (row0_keys=[${sampleKeys}])`;
       await recordWebsiteSyncError(msg);
       return { ok: false, synced: 0, totalFetched: rawRows.length, lookbackDays, error: msg };
     }
