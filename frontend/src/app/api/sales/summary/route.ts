@@ -1,11 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import pool from "@/lib/db";
 import { getCityTier } from "@/lib/cityTiers";
-import { normalizedSkuExpr, estimatedCogsLateralJoin } from "@/lib/skuNormalize";
+import { normalizedSkuExpr } from "@/lib/skuNormalize";
 import { stateMatchKeys, stateNormalizeSqlExpr } from "@/lib/stateNormalize";
 import {
   activeCountExpr,
   baseSalesConditions,
+  brandFilterCondition,
   channelFilterCondition,
   normalizeDateStr,
   profitExpr,
@@ -53,7 +54,7 @@ export async function GET(req: NextRequest) {
         params.push(...skus);
       }
     }
-    if (brand) { conditions.push(`LOWER(ec.brand) = LOWER($${idx++})`); params.push(brand); }
+    if (brand) { conditions.push(brandFilterCondition("orders", `$${idx++}`)); params.push(brand); }
     if (year) { conditions.push(`EXTRACT(YEAR FROM orders.purchase_date AT TIME ZONE 'Asia/Kolkata') = $${idx++}`); params.push(parseInt(year)); }
     if (month) { conditions.push(`TO_CHAR(orders.purchase_date AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM') = $${idx++}`); params.push(month); }
     if (state) {
@@ -102,47 +103,40 @@ export async function GET(req: NextRequest) {
     }
 
     const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-    const fromClause = `FROM orders ${estimatedCogsLateralJoin("orders")}`;
+    const fromClause = "FROM orders";
 
-    // Monthly aggregated (grouped by Asia/Kolkata timezone to avoid boundary spillovers)
-    const monthlyResult = await pool.query(`
-      SELECT TO_CHAR(orders.purchase_date AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM') as month,
-             ${ACTIVE_COUNT_EXPR} as total_orders,
-             COALESCE(SUM(${REVENUE_EXPR}), 0) as total_revenue,
-             COALESCE(SUM(${PROFIT_EXPR}), 0) as total_profit,
-             COALESCE(SUM(${UNITS_EXPR}), 0) as total_units
-      ${fromClause} ${where}
-      GROUP BY TO_CHAR(orders.purchase_date AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM')
-      ORDER BY month ASC
-    `, params);
-
-    // SKU-wise summary (variants collapsed to base SKU)
-    const skuResult = await pool.query(`
-      SELECT ${NORM_SKU} as sku,
-             ${ACTIVE_COUNT_EXPR} as total_orders,
-             COALESCE(SUM(${REVENUE_EXPR}), 0) as total_revenue,
-             COALESCE(SUM(${PROFIT_EXPR}), 0) as total_profit,
-             COALESCE(SUM(${UNITS_EXPR}), 0) as total_units
-      ${fromClause} ${where}
-      GROUP BY ${NORM_SKU}
-      ORDER BY total_revenue DESC
-      LIMIT 20
-    `, params);
-
-    // Daily sales for the last 30 days (also filtered)
-    const dailyResult = await pool.query(`
-      SELECT TO_CHAR(orders.purchase_date AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD') as date,
-             ${ACTIVE_COUNT_EXPR} as total_orders,
-             COALESCE(SUM(${REVENUE_EXPR}), 0) as total_revenue,
-             COALESCE(SUM(${PROFIT_EXPR}), 0) as total_profit
-      ${fromClause} ${where}
-      ${conditions.length > 0 ? "AND" : "WHERE"} orders.purchase_date >= NOW() - INTERVAL '30 days'
-      GROUP BY TO_CHAR(orders.purchase_date AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD')
-      ORDER BY date ASC
-    `, params);
-
-    // Available filter options (unfiltered so user can always access all choices)
-    const [filtersResult, yearsResult, brandsResult] = await Promise.all([
+    const [monthlyResult, skuResult, dailyResult, filtersResult, yearsResult, brandsResult] = await Promise.all([
+      pool.query(`
+        SELECT TO_CHAR(orders.purchase_date AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM') as month,
+               ${ACTIVE_COUNT_EXPR} as total_orders,
+               COALESCE(SUM(${REVENUE_EXPR}), 0) as total_revenue,
+               COALESCE(SUM(${PROFIT_EXPR}), 0) as total_profit,
+               COALESCE(SUM(${UNITS_EXPR}), 0) as total_units
+        ${fromClause} ${where}
+        GROUP BY TO_CHAR(orders.purchase_date AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM')
+        ORDER BY month ASC
+      `, params),
+      pool.query(`
+        SELECT ${NORM_SKU} as sku,
+               ${ACTIVE_COUNT_EXPR} as total_orders,
+               COALESCE(SUM(${REVENUE_EXPR}), 0) as total_revenue,
+               COALESCE(SUM(${PROFIT_EXPR}), 0) as total_profit,
+               COALESCE(SUM(${UNITS_EXPR}), 0) as total_units
+        ${fromClause} ${where}
+        GROUP BY ${NORM_SKU}
+        ORDER BY total_revenue DESC
+        LIMIT 20
+      `, params),
+      pool.query(`
+        SELECT TO_CHAR(orders.purchase_date AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD') as date,
+               ${ACTIVE_COUNT_EXPR} as total_orders,
+               COALESCE(SUM(${REVENUE_EXPR}), 0) as total_revenue,
+               COALESCE(SUM(${PROFIT_EXPR}), 0) as total_profit
+        ${fromClause} ${where}
+        ${conditions.length > 0 ? "AND" : "WHERE"} orders.purchase_date >= NOW() - INTERVAL '30 days'
+        GROUP BY TO_CHAR(orders.purchase_date AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD')
+        ORDER BY date ASC
+      `, params),
       pool.query(`SELECT DISTINCT ${normalizedSkuExpr("sku")} as sku FROM orders WHERE sku IS NOT NULL AND TRIM(sku) <> '' AND sku !~ '[|,]' ORDER BY sku`),
       pool.query(`SELECT DISTINCT EXTRACT(YEAR FROM purchase_date AT TIME ZONE 'Asia/Kolkata') as year FROM orders WHERE purchase_date IS NOT NULL AND purchase_date <= NOW() ORDER BY year DESC`),
       pool.query(`SELECT DISTINCT UPPER(brand) as brand FROM estimated_cogs WHERE brand IS NOT NULL ORDER BY brand`),

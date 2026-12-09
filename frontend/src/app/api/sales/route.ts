@@ -1,11 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import pool from "@/lib/db";
 import { getCityTier } from "@/lib/cityTiers";
-import { normalizedSkuExpr, estimatedCogsLateralJoin } from "@/lib/skuNormalize";
+import { normalizedSkuExpr } from "@/lib/skuNormalize";
 import { stateMatchKeys, stateNormalizeSqlExpr } from "@/lib/stateNormalize";
 import {
   activeCountExpr,
   baseSalesConditions,
+  brandFilterCondition,
   channelDisplayExpr,
   channelFilterCondition,
   normalizeDateStr,
@@ -96,7 +97,7 @@ export async function GET(req: NextRequest) {
       }
     }
     if (brand) {
-      conditions.push(`LOWER(ec.brand) = LOWER($${paramIdx++})`);
+      conditions.push(brandFilterCondition("o", `$${paramIdx++}`));
       params.push(brand);
     }
 
@@ -123,9 +124,9 @@ export async function GET(req: NextRequest) {
     }
 
     const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-    const fromClause = `FROM orders o ${estimatedCogsLateralJoin("o")}`;
+    const fromClause = "FROM orders o";
 
-    let query = `
+    const listQuery = `
       SELECT o.id, o.amazon_order_id, o.purchase_date, o.order_status,
              o.fulfillment_channel, o.sales_channel,
              ${channelDisplayExpr("o")} as channel_label,
@@ -136,22 +137,13 @@ export async function GET(req: NextRequest) {
              o.ship_city, o.ship_state
       ${fromClause}
       ${where}
+      ORDER BY o.purchase_date DESC NULLS LAST LIMIT $${paramIdx++} OFFSET $${paramIdx++}
     `;
+    const listParams = [...params, limit, offset];
 
-    // Get total count
-    const countQuery = `SELECT COUNT(*) as total ${fromClause} ${where}`;
-    const countResult = await pool.query(countQuery, params);
-    const total = parseInt(countResult.rows[0].total);
-
-    query += ` ORDER BY o.purchase_date DESC NULLS LAST LIMIT $${paramIdx++} OFFSET $${paramIdx++}`;
-    params.push(limit, offset);
-
-    const result = await pool.query(query, params);
-
-    // Summary metrics (using same filters)
-    const summaryParams = params.slice(0, params.length - 2); // exclude limit/offset
     const summaryQuery = `
       SELECT
+        COUNT(*) as total_raw_count,
         ${ACTIVE_COUNT_EXPR} as total_orders,
         COALESCE(SUM(${REVENUE_EXPR}), 0) as total_revenue,
         COALESCE(SUM(${PROFIT_EXPR}), 0) as total_profit,
@@ -160,11 +152,18 @@ export async function GET(req: NextRequest) {
       ${fromClause}
       ${where}
     `;
-    const summaryResult = await pool.query(summaryQuery, summaryParams);
+
+    const [result, summaryResult] = await Promise.all([
+      pool.query(listQuery, listParams),
+      pool.query(summaryQuery, params),
+    ]);
+
+    const summaryRow = summaryResult.rows[0] || {};
+    const total = parseInt(summaryRow.total_raw_count || "0");
 
     return NextResponse.json({
       orders: result.rows,
-      summary: summaryResult.rows[0],
+      summary: summaryRow,
       pagination: { total, limit, offset },
     });
   } catch (error) {

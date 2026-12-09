@@ -4,6 +4,8 @@
  * consistent across orders, summary, and geography queries.
  */
 
+import { normalizedSkuExpr } from "@/lib/skuNormalize";
+
 export type SalesChannelBucket = "website" | "amazon" | "b2b";
 
 const VALID_CHANNELS = new Set<SalesChannelBucket>(["website", "amazon", "b2b"]);
@@ -111,6 +113,15 @@ export function channelFilterCondition(alias: string, channel: string | null | u
   const parsed = parseSalesChannel(channel);
   if (!parsed) return null;
   return `${channelBucketExpr(alias)} = '${parsed}'`;
+}
+
+/** Filters orders by brand via single-pass estimated_cogs subqueries (avoids 30k-row LATERAL scan). */
+export function brandFilterCondition(alias: string, paramRef: string): string {
+  const norm = normalizedSkuExpr(`${alias}.sku`);
+  return `(
+    LOWER(${alias}.sku) IN (SELECT LOWER(sku) FROM estimated_cogs WHERE LOWER(brand) = LOWER(${paramRef}))
+    OR LOWER(${norm}) IN (SELECT LOWER(sku) FROM estimated_cogs WHERE LOWER(brand) = LOWER(${paramRef}))
+  )`;
 }
 
 /** Human-readable channel label for tables and exports. */

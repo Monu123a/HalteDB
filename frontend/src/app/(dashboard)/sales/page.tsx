@@ -132,6 +132,14 @@ export default function SalesPage() {
   const fetchAll = useCallback(async () => {
     setLoading(true);
     const p = buildParams();
+    const safeJson = async (res: Response) => {
+      if (!res.ok) return null;
+      try {
+        return await res.json();
+      } catch {
+        return null;
+      }
+    };
     try {
       const [sumRes, geoRes, ordRes, predRes] = await Promise.all([
         fetch(`/api/sales/summary?${p}`),
@@ -140,12 +148,12 @@ export default function SalesPage() {
         fetch("/api/sales/predictions"),
       ]);
       const [sumData, geoData, ordData, predData] = await Promise.all([
-        sumRes.json(), geoRes.json(), ordRes.json(), predRes.json(),
+        safeJson(sumRes), safeJson(geoRes), safeJson(ordRes), safeJson(predRes),
       ]);
-      setSummary(sumData);
-      setGeo(geoData);
-      setOrders(ordData);
-      setPredictions(predData);
+      if (sumData) setSummary(sumData);
+      if (geoData) setGeo(geoData);
+      if (ordData) setOrders(ordData);
+      if (predData) setPredictions(predData);
     } catch (err) { console.error("Fetch error", err); }
     finally { setLoading(false); }
   }, [buildParams, page]);

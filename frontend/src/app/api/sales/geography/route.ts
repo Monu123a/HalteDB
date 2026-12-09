@@ -6,10 +6,11 @@ import {
   stateMatchKeys,
   stateNormalizeSqlExpr,
 } from "@/lib/stateNormalize";
-import { normalizedSkuExpr, estimatedCogsLateralJoin } from "@/lib/skuNormalize";
+import { normalizedSkuExpr } from "@/lib/skuNormalize";
 import {
   activeCountExpr,
   baseSalesConditions,
+  brandFilterCondition,
   channelFilterCondition,
   normalizeDateStr,
   profitExpr,
@@ -84,7 +85,7 @@ export async function GET(req: NextRequest) {
       }
     }
     if (brand) {
-      where += ` AND LOWER(ec.brand) = LOWER($${idx++})`;
+      where += ` AND ${brandFilterCondition("orders", `$${idx++}`)}`;
       params.push(brand);
     }
     if (year) {
@@ -136,9 +137,8 @@ export async function GET(req: NextRequest) {
       params.push(...tierCities);
     }
 
-    const fromClause = `FROM orders ${estimatedCogsLateralJoin("orders")}`;
+    const fromClause = "FROM orders";
 
-    /* ── By State ── */
     const byStateQuery = `
       SELECT orders.ship_state as state,
              ${ACTIVE_COUNT_EXPR} as total_orders,
@@ -150,9 +150,6 @@ export async function GET(req: NextRequest) {
       GROUP BY orders.ship_state
       ORDER BY total_revenue DESC
     `;
-    const byStateResult = await pool.query(byStateQuery, params);
-
-    /* ── By City ── */
     const byCityQuery = `
       SELECT orders.ship_city as city, orders.ship_state as state,
              ${ACTIVE_COUNT_EXPR} as total_orders,
@@ -163,7 +160,33 @@ export async function GET(req: NextRequest) {
       GROUP BY orders.ship_city, orders.ship_state
       ORDER BY total_revenue DESC
     `;
-    const byCityResult = await pool.query(byCityQuery, params);
+    const allCitiesQuery = `
+      SELECT orders.ship_city as city,
+             ${ACTIVE_COUNT_EXPR} as total_orders,
+             COALESCE(SUM(${REVENUE_EXPR}), 0) as total_revenue,
+             COALESCE(SUM(${PROFIT_EXPR}), 0) as total_profit,
+             COALESCE(SUM(${UNITS_EXPR}), 0) as total_units
+      ${fromClause} ${where}
+      GROUP BY orders.ship_city
+    `;
+    const statesListQuery = `
+      SELECT DISTINCT ship_state as state FROM orders 
+      WHERE ship_state IS NOT NULL AND ship_state != ''
+      ORDER BY ship_state
+    `;
+    const citiesListQuery = `
+      SELECT DISTINCT ship_city as city FROM orders 
+      WHERE ship_city IS NOT NULL AND ship_city != ''
+      ORDER BY ship_city
+    `;
+
+    const [byStateResult, byCityResult, allCitiesResult, statesList, citiesList] = await Promise.all([
+      pool.query(byStateQuery, params),
+      pool.query(byCityQuery, params),
+      pool.query(allCitiesQuery, params),
+      pool.query(statesListQuery),
+      pool.query(citiesListQuery),
+    ]);
 
     /* ── Attach tier labels + canonical state ── */
     const citiesWithTier = byCityResult.rows.map((r: Record<string, unknown>) => ({
@@ -195,18 +218,6 @@ export async function GET(req: NextRequest) {
       }))
       .sort((a, b) => b.total_revenue - a.total_revenue);
 
-    /* ── By Tier (aggregated from current filtered results) ── */
-    const allCitiesQuery = `
-      SELECT orders.ship_city as city,
-             ${ACTIVE_COUNT_EXPR} as total_orders,
-             COALESCE(SUM(${REVENUE_EXPR}), 0) as total_revenue,
-             COALESCE(SUM(${PROFIT_EXPR}), 0) as total_profit,
-             COALESCE(SUM(${UNITS_EXPR}), 0) as total_units
-      ${fromClause} ${where}
-      GROUP BY orders.ship_city
-    `;
-    const allCitiesResult = await pool.query(allCitiesQuery, params);
-
     const tierAgg: Record<string, { orders: number; revenue: number; profit: number; units: number }> = {
       "Tier 1": { orders: 0, revenue: 0, profit: 0, units: 0 },
       "Tier 2": { orders: 0, revenue: 0, profit: 0, units: 0 },
@@ -231,24 +242,8 @@ export async function GET(req: NextRequest) {
       total_units: data.units,
     }));
 
-    /* ── Filter Lists ── */
-    const statesListQuery = `
-      SELECT DISTINCT ship_state as state FROM orders 
-      WHERE ship_state IS NOT NULL AND ship_state != ''
-      ORDER BY ship_state
-    `;
-    const citiesListQuery = `
-      SELECT DISTINCT ship_city as city FROM orders 
-      WHERE ship_city IS NOT NULL AND ship_city != ''
-      ORDER BY ship_city
-    `;
-    const [statesList, citiesList] = await Promise.all([
-      pool.query(statesListQuery),
-      pool.query(citiesListQuery),
-    ]);
-
     const canonicalStates = Array.from(
-      new Set(
+      new Set<string>(
         statesList.rows
           .map((r: { state: string }) => canonicalState(r.state))
           .filter((s: string | null): s is string => !!s),
