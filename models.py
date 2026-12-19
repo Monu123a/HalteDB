@@ -93,7 +93,9 @@ class SyncMeta(Base):
 
     id = Column(Integer, primary_key=True, default=1)
     last_orders_sync = Column(DateTime(timezone=True), nullable=True)
+    last_orders_error = Column(String, nullable=True)
     last_inventory_sync = Column(DateTime(timezone=True), nullable=True)
+    last_inventory_error = Column(String, nullable=True)
     last_inbound_shipments_sync = Column(DateTime(timezone=True), nullable=True)
     last_inbound_shipments_error = Column(String, nullable=True)
     last_website_orders_sync = Column(DateTime(timezone=True), nullable=True)

@@ -18,7 +18,9 @@ from crud import (
     reset_and_upsert_inbound_quantities,
     get_sync_meta,
     update_orders_sync_time,
+    update_orders_sync_error,
     update_inventory_sync_time,
+    update_inventory_sync_error,
     update_inbound_shipments_sync_time,
     update_inbound_shipments_sync_error,
 )
@@ -41,6 +43,10 @@ AMAZON_FINANCE_LOOKUP_LIMIT = int(os.getenv("AMAZON_FINANCE_LOOKUP_LIMIT", "0"))
 AMAZON_FINANCE_LOOKUP_DELAY_SECONDS = float(os.getenv("AMAZON_FINANCE_LOOKUP_DELAY_SECONDS", "2.1"))
 AMAZON_FINANCE_LOOKUP_MAX_RETRIES = int(os.getenv("AMAZON_FINANCE_LOOKUP_MAX_RETRIES", "3"))
 AMAZON_FINANCE_LOOKUP_BACKOFF_MULTIPLIER = float(os.getenv("AMAZON_FINANCE_LOOKUP_BACKOFF_MULTIPLIER", "2.0"))
+REPORT_POLL_INTERVAL_SECONDS = float(os.getenv("SP_API_REPORT_POLL_INTERVAL_SECONDS", "15"))
+REPORT_MAX_POLL_SECONDS = float(os.getenv("SP_API_REPORT_MAX_POLL_SECONDS", "600"))
+MAX_INBOUND_PAGES = int(os.getenv("SP_API_MAX_INBOUND_PAGES", "100"))
+ORDERS_SYNC_CHUNK_DAYS = int(os.getenv("SP_API_ORDERS_CHUNK_DAYS", "25"))
 ORIGIN_PINCODE = os.getenv("ORIGIN_PINCODE", "160012")
 AMAZON_FEE_INCLUDE_KEYWORDS = (
     "fba", "fulfillment", "shipping", "shipment", "weight",
@@ -106,11 +112,68 @@ async def get_amazon_access_token() -> str:
         return _cached_token
 
 
+def _invalidate_amazon_access_token() -> None:
+    global _cached_token, _cached_token_expires_at
+    _cached_token = None
+    _cached_token_expires_at = 0.0
+
+
+async def _poll_sp_api_report(
+    client: httpx.AsyncClient,
+    endpoint: str,
+    headers: dict[str, str],
+    report_id: str,
+    label: str,
+) -> str | None:
+    """Poll an SP-API report until DONE/DONE_NO_DATA, bounded by REPORT_MAX_POLL_SECONDS."""
+    import time
+
+    deadline = time.monotonic() + REPORT_MAX_POLL_SECONDS
+    while True:
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"{label} report {report_id} timed out after {int(REPORT_MAX_POLL_SECONDS)}s")
+
+        await asyncio.sleep(REPORT_POLL_INTERVAL_SECONDS)
+        poll_res = await client.get(f"{endpoint}/reports/2021-06-30/reports/{report_id}", headers=headers)
+        if poll_res.status_code in (401, 403):
+            _invalidate_amazon_access_token()
+            headers["x-amz-access-token"] = await get_amazon_access_token()
+            continue
+        if poll_res.status_code == 429:
+            logger.warning("  Polling %s report throttled (429), backing off...", label)
+            await asyncio.sleep(5)
+            continue
+        poll_res.raise_for_status()
+
+        status_data = poll_res.json()
+        status = status_data.get("processingStatus")
+        logger.info(f"  Polling {label} report: {status}")
+
+        if status == "DONE":
+            return status_data.get("reportDocumentId")
+        if status == "DONE_NO_DATA":
+            return None
+        if status in {"CANCELLED", "FATAL"}:
+            raise ValueError(f"{label} report failed with status: {status}")
+
+
 # ============================================
 # Inventory Sync (Ledger Report)
 # ============================================
 
 async def run_inventory_sync_job(session: AsyncSession):
+    try:
+        return await _run_inventory_sync_job(session)
+    except Exception as exc:
+        await session.rollback()
+        try:
+            await update_inventory_sync_error(session, f"{type(exc).__name__}: {exc}")
+        except Exception:
+            logger.exception("Failed to record inventory sync error")
+        raise
+
+
+async def _run_inventory_sync_job(session: AsyncSession):
     endpoint = os.getenv("SP_API_ENDPOINT")
     if not endpoint:
         raise ValueError("Missing SP_API_ENDPOINT in environment")
@@ -148,21 +211,11 @@ async def run_inventory_sync_job(session: AsyncSession):
         report_id = res.json()["reportId"]
         logger.info(f"Report requested! ID: {report_id}. Polling...")
 
-        document_id = None
-        while True:
-            await asyncio.sleep(15)
-            poll_res = await client.get(f"{endpoint}/reports/2021-06-30/reports/{report_id}", headers=headers)
-            poll_res.raise_for_status()
-            status_data = poll_res.json()
-            status = status_data["processingStatus"]
-            logger.info(f"  Polling inventory report: {status}")
-
-            if status == "DONE":
-                document_id = status_data["reportDocumentId"]
-                break
-            elif status in ["CANCELLED", "FATAL"]:
-                logger.error("Report generation failed or was cancelled by Amazon.")
-                return
+        document_id = await _poll_sp_api_report(client, endpoint, headers, report_id, "inventory")
+        if not document_id:
+            await update_inventory_sync_time(session, datetime.now(timezone.utc))
+            logger.info("Inventory report had no data; updated sync time.")
+            return
 
         doc_res = await client.get(f"{endpoint}/reports/2021-06-30/documents/{document_id}", headers=headers)
         doc_res.raise_for_status()
@@ -293,7 +346,7 @@ async def _run_inbound_shipments_sync(session: AsyncSession, lookback_days: int 
     next_token: str | None = None
 
     async with httpx.AsyncClient(timeout=60.0, headers=headers) as client:
-        while True:
+        for _ in range(MAX_INBOUND_PAGES):
             if next_token:
                 # SP-API spec: when paginating, only QueryType=NEXT_TOKEN + NextToken are needed
                 p = {
@@ -305,6 +358,11 @@ async def _run_inbound_shipments_sync(session: AsyncSession, lookback_days: int 
                 p = params
 
             r = await client.get(url, params=p)
+            if r.status_code in (401, 403):
+                _invalidate_amazon_access_token()
+                headers["x-amz-access-token"] = await get_amazon_access_token()
+                client.headers.update(headers)
+                continue
             if r.status_code == 429:
                 logger.warning("Inbound shipments rate-limited, sleeping 5s...")
                 await asyncio.sleep(5)
@@ -316,6 +374,8 @@ async def _run_inbound_shipments_sync(session: AsyncSession, lookback_days: int 
             next_token = data.get("NextToken")
             if not next_token:
                 break
+        else:
+            logger.warning("Inbound shipments pagination hit MAX_INBOUND_PAGES (%s)", MAX_INBOUND_PAGES)
 
     logger.info("Got %d inbound shipments from Amazon", len(all_shipments))
 
@@ -358,7 +418,7 @@ async def _run_inbound_shipments_sync(session: AsyncSession, lookback_days: int 
     async with httpx.AsyncClient(timeout=60.0, headers=headers) as client:
         items_url = f"{endpoint}/fba/inbound/v0/shipmentItems"
         next_token: str | None = None
-        while True:
+        for _ in range(MAX_INBOUND_PAGES):
             if next_token:
                 params = {
                     "MarketplaceId": marketplace_id,
@@ -595,23 +655,17 @@ async def fetch_orders_date_range(
         }
 
         res = await client.post(f"{endpoint}/reports/2021-06-30/reports", headers=headers, json=create_payload)
+        if res.status_code in (401, 403):
+            _invalidate_amazon_access_token()
+            headers["x-amz-access-token"] = await get_amazon_access_token()
+            res = await client.post(f"{endpoint}/reports/2021-06-30/reports", headers=headers, json=create_payload)
         res.raise_for_status()
         report_id = res.json()["reportId"]
 
-        document_id = None
-        while True:
-            await asyncio.sleep(15)
-            poll_res = await client.get(f"{endpoint}/reports/2021-06-30/reports/{report_id}", headers=headers)
-            poll_res.raise_for_status()
-            status_data = poll_res.json()
-            status = status_data["processingStatus"]
-            logger.info(f"  Polling orders report: {status}")
-
-            if status == "DONE":
-                document_id = status_data["reportDocumentId"]
-                break
-            elif status in ["CANCELLED", "FATAL"]:
-                raise ValueError(f"Order report failed with status: {status}")
+        document_id = await _poll_sp_api_report(client, endpoint, headers, report_id, "orders")
+        if not document_id:
+            logger.info(f"Orders report empty for {start_time.strftime('%Y-%m-%d')} → {end_time.strftime('%Y-%m-%d')}.")
+            return
 
         doc_res = await client.get(f"{endpoint}/reports/2021-06-30/documents/{document_id}", headers=headers)
         doc_res.raise_for_status()
@@ -710,28 +764,41 @@ ORDERS_SYNC_LOOKBACK_DAYS = int(os.getenv("ORDERS_SYNC_LOOKBACK_DAYS", "30"))
 
 async def run_incremental_orders_sync(session: AsyncSession):
     """
-    Fetches orders updated since the last sync (BY_LAST_UPDATE report). The
-    lookback window is wide enough that any order whose status changes within
-    ~30 days of placement gets re-synced — so Pending → Shipped/Cancelled
-    transitions don't freeze the row at its purchase-day status.
+    Fetches orders updated since the last sync (BY_LAST_UPDATE report).
+    Chunks prolonged gaps into <= ORDERS_SYNC_CHUNK_DAYS windows so SP-API's 30-day
+    report limit never rejects catch-up syncs.
     """
-    meta = await get_sync_meta(session)
+    try:
+        meta = await get_sync_meta(session)
 
-    now = datetime.now(timezone.utc).replace(microsecond=0)
+        now = datetime.now(timezone.utc).replace(microsecond=0)
 
-    lookback_start = now - timedelta(days=ORDERS_SYNC_LOOKBACK_DAYS)
-    if meta.last_orders_sync:
-        start_time = max(meta.last_orders_sync - timedelta(hours=1), lookback_start)
-    else:
-        start_time = lookback_start
+        max_lookback_start = now - timedelta(days=max(ORDERS_SYNC_LOOKBACK_DAYS, 30))
+        if meta.last_orders_sync:
+            start_time = min(meta.last_orders_sync - timedelta(hours=1), now - timedelta(hours=1))
+            if start_time < now - timedelta(days=365):
+                start_time = max_lookback_start
+        else:
+            start_time = max_lookback_start
 
-    logger.info(f"Incremental orders sync: {start_time.isoformat()} → {now.isoformat()} (BY_LAST_UPDATE)")
+        logger.info(f"Incremental orders sync: {start_time.isoformat()} → {now.isoformat()} (BY_LAST_UPDATE)")
 
-    await fetch_orders_date_range(session, start_time, now, by_last_update=True)
+        chunk_start = start_time
+        chunk_delta = timedelta(days=max(1, min(ORDERS_SYNC_CHUNK_DAYS, 28)))
+        while chunk_start < now:
+            chunk_end = min(chunk_start + chunk_delta, now)
+            await fetch_orders_date_range(session, chunk_start, chunk_end, by_last_update=True)
+            chunk_start = chunk_end
 
-    # Update the sync timestamp
-    await update_orders_sync_time(session, now)
-    logger.info("Incremental orders sync complete!")
+        await update_orders_sync_time(session, now)
+        logger.info("Incremental orders sync complete!")
+    except Exception as exc:
+        await session.rollback()
+        try:
+            await update_orders_sync_error(session, f"{type(exc).__name__}: {exc}")
+        except Exception:
+            logger.exception("Failed to record orders sync error")
+        raise
 
 
 # ============================================
@@ -1842,29 +1909,9 @@ async def _request_report_rows(
         report_id = response.json()["reportId"]
         logger.info("Requested %s report %s", report_type, report_id)
 
-        status_data = None
-        while True:
-            await asyncio.sleep(15)
-            poll_res = await client.get(
-                f"{endpoint}/reports/2021-06-30/reports/{report_id}",
-                headers={"x-amz-access-token": access_token},
-            )
-            if poll_res.status_code >= 400:
-                raise ValueError(
-                    f"{report_type} polling failed: {poll_res.status_code} {poll_res.text[:250]}"
-                )
-            status_data = poll_res.json()
-            status = status_data.get("processingStatus")
-            logger.info("Polling %s report %s: %s", report_type, report_id, status)
-
-            if status == "DONE":
-                break
-            if status == "DONE_NO_DATA":
-                return []
-            if status in {"CANCELLED", "FATAL"}:
-                raise ValueError(f"{report_type} failed with status {status}")
-
-        report_document_id = status_data.get("reportDocumentId")
+        headers = {"x-amz-access-token": access_token}
+        report_document_id = await _poll_sp_api_report(client, endpoint, headers, report_id, report_type)
+        access_token = headers["x-amz-access-token"]
         if not report_document_id:
             return []
 
@@ -2363,13 +2410,13 @@ async def _fetch_amazon_prices(identifiers: list[str], item_type: str, param_nam
 
 
 AMAZON_FINANCE_AUTO_BACKFILL_DAYS = int(os.getenv("AMAZON_FINANCE_AUTO_BACKFILL_DAYS", "30"))
+AMAZON_FINANCE_MAX_ORDERS_PER_RUN = int(os.getenv("AMAZON_FINANCE_MAX_ORDERS_PER_RUN", "60"))
 
 
 async def run_amazon_finance_actuals_sync(session: AsyncSession, days: int | None = None):
-    """Pulls SP-API Finance actuals (referral fee + outbound shipping) for every
-    Amazon-fulfilled order in the last `days` window that is still missing either
-    value. No per-batch cap — runs to completion so dashboards reflect API data
-    as soon as Amazon settles each order."""
+    """Pulls SP-API Finance actuals (referral fee + outbound shipping) for Amazon-fulfilled
+    orders in the last `days` window missing either value. Bounded per run so scheduled syncs
+    stay fast while clearing backlogs progressively."""
     days = days or AMAZON_FINANCE_AUTO_BACKFILL_DAYS
 
     rows = (await session.execute(sa_text("""
@@ -2389,12 +2436,15 @@ async def run_amazon_finance_actuals_sync(session: AsyncSession, days: int | Non
             OR COALESCE(o.shipping_price, 0) <= 0
             OR COALESCE(se.rate_source, '') <> 'sp_api_finance'
           )
-        ORDER BY o.purchase_date ASC NULLS LAST
+        ORDER BY o.purchase_date DESC NULLS LAST
     """), {"days": days})).all()
 
     order_map: dict[str, list[str]] = defaultdict(list)
     for row in rows:
-        order_map[str(row[0])].append(str(row[1]))
+        order_id = str(row[0])
+        if order_id not in order_map and AMAZON_FINANCE_MAX_ORDERS_PER_RUN > 0 and len(order_map) >= AMAZON_FINANCE_MAX_ORDERS_PER_RUN:
+            continue
+        order_map[order_id].append(str(row[1]))
 
     if not order_map:
         logger.info("Finance actuals sync: no eligible Amazon orders need a refresh.")
@@ -2463,26 +2513,42 @@ async def run_amazon_finance_actuals_sync(session: AsyncSession, days: int | Non
         await recalculate_profitability_all(session)
 
 
-async def run_full_sync(session: AsyncSession):
+async def run_full_sync(
+    session: AsyncSession | None = None,
+    session_factory=None,
+    phase_timeout_seconds: float = 900.0,
+):
     """
-    Runs inventory sync, incremental orders sync, and product specs sync.
-    Called by the hourly cron and the manual Sync button.
+    Runs incremental orders sync FIRST (so new orders never stall behind slower jobs),
+    followed by inventory, product specs, shipment costs, inbound shipments, and finance actuals.
+    Each phase runs with a bounded timeout and its own DB session when `session_factory` is given.
     """
     logger.info("=== STARTING FULL SYNC ===")
     failures: list[str] = []
 
     async def _run_phase(label: str, runner):
         logger.info(label)
-        try:
-            await runner(session)
-        except Exception:
-            await session.rollback()
-            phase_name = label.replace("--- ", "").replace(" ---", "")
-            failures.append(phase_name)
-            logger.exception("%s failed", phase_name)
+        phase_name = label.replace("--- ", "").replace(" ---", "")
+        if session_factory is not None:
+            async with session_factory() as phase_session:
+                try:
+                    await asyncio.wait_for(runner(phase_session), timeout=phase_timeout_seconds)
+                except Exception:
+                    await phase_session.rollback()
+                    failures.append(phase_name)
+                    logger.exception("%s failed", phase_name)
+        elif session is not None:
+            try:
+                await asyncio.wait_for(runner(session), timeout=phase_timeout_seconds)
+            except Exception:
+                await session.rollback()
+                failures.append(phase_name)
+                logger.exception("%s failed", phase_name)
+        else:
+            raise ValueError("Either session or session_factory must be provided to run_full_sync")
 
-    await _run_phase("--- Phase 1: Inventory Sync ---", run_inventory_sync_job)
-    await _run_phase("--- Phase 2: Incremental Orders Sync ---", run_incremental_orders_sync)
+    await _run_phase("--- Phase 1: Incremental Orders Sync ---", run_incremental_orders_sync)
+    await _run_phase("--- Phase 2: Inventory Sync ---", run_inventory_sync_job)
     await _run_phase("--- Phase 3: Product Specifications Sync ---", run_product_specs_sync)
     await _run_phase("--- Phase 4: Shipment Cost Sync ---", run_shipment_sync)
     await _run_phase("--- Phase 5: Inbound Shipments Sync ---", run_inbound_shipments_sync)

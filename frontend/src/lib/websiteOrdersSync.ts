@@ -1,4 +1,13 @@
 import pool from "@/lib/db";
+import {
+  backfillOrderCogsAndProfit,
+  readSyncStatusFromDb,
+  recordSyncError,
+  recordSyncSuccess,
+  type SyncStatusSnapshot,
+} from "@/lib/syncMetaDb";
+
+export { readSyncStatusFromDb, type SyncStatusSnapshot };
 
 const DEFAULT_HALTE_API_URL = "https://halte.in";
 const DEFAULT_LOOKBACK_DAYS = 30;
@@ -10,15 +19,6 @@ export interface WebsiteSyncResult {
   totalFetched: number;
   lookbackDays: number;
   error: string | null;
-}
-
-export interface SyncStatusSnapshot {
-  last_orders_sync: string | null;
-  last_inventory_sync: string | null;
-  last_website_orders_sync: string | null;
-  last_website_orders_error: string | null;
-  last_inbound_shipments_sync: string | null;
-  last_inbound_shipments_error: string | null;
 }
 
 interface RawWebsiteOrder {
@@ -159,34 +159,12 @@ function expandNestedOrderRows(rows: RawWebsiteOrder[]): RawWebsiteOrder[] {
   return out;
 }
 
-function isUndefinedColumnError(err: unknown): boolean {
-  return typeof err === "object" && err !== null && (err as { code?: string }).code === "42703";
-}
-
 async function recordWebsiteSyncSuccess(): Promise<void> {
-  await pool.query("INSERT INTO sync_meta (id) VALUES (1) ON CONFLICT (id) DO NOTHING");
-  try {
-    await pool.query(
-      "UPDATE sync_meta SET last_website_orders_sync = NOW(), last_website_orders_error = NULL WHERE id = 1",
-    );
-  } catch (err) {
-    if (!isUndefinedColumnError(err)) throw err;
-    await pool.query("UPDATE sync_meta SET last_website_orders_sync = NOW() WHERE id = 1");
-  }
+  await recordSyncSuccess("last_website_orders_sync", "last_website_orders_error");
 }
 
 async function recordWebsiteSyncError(message: string): Promise<void> {
-  try {
-    await pool.query("INSERT INTO sync_meta (id) VALUES (1) ON CONFLICT (id) DO NOTHING");
-    await pool.query(
-      "UPDATE sync_meta SET last_website_orders_error = $1 WHERE id = 1",
-      [message.slice(0, 1000)],
-    );
-  } catch (err) {
-    if (!isUndefinedColumnError(err)) {
-      console.error("Failed to record website sync error:", err);
-    }
-  }
+  await recordSyncError("last_website_orders_error", message);
 }
 
 async function computeLookback(): Promise<{ syncAll: boolean; lookbackDays: number }> {
@@ -214,50 +192,6 @@ async function computeLookback(): Promise<{ syncAll: boolean; lookbackDays: numb
   } catch {
     return { syncAll: false, lookbackDays: baseDays };
   }
-}
-
-/** Reads sync_meta directly from Supabase as a fallback when the Python backend is asleep or busy. */
-export async function readSyncStatusFromDb(): Promise<SyncStatusSnapshot> {
-  await pool.query("INSERT INTO sync_meta (id) VALUES (1) ON CONFLICT (id) DO NOTHING");
-  const baseRes = await pool.query<{
-    last_orders_sync: string | null;
-    last_inventory_sync: string | null;
-  }>("SELECT last_orders_sync, last_inventory_sync FROM sync_meta WHERE id = 1");
-
-  const snap: SyncStatusSnapshot = {
-    last_orders_sync: baseRes.rows[0]?.last_orders_sync ?? null,
-    last_inventory_sync: baseRes.rows[0]?.last_inventory_sync ?? null,
-    last_website_orders_sync: null,
-    last_website_orders_error: null,
-    last_inbound_shipments_sync: null,
-    last_inbound_shipments_error: null,
-  };
-
-  try {
-    const ext = await pool.query<{
-      last_website_orders_sync: string | null;
-      last_inbound_shipments_sync: string | null;
-      last_inbound_shipments_error: string | null;
-    }>(
-      "SELECT last_website_orders_sync, last_inbound_shipments_sync, last_inbound_shipments_error FROM sync_meta WHERE id = 1",
-    );
-    snap.last_website_orders_sync = ext.rows[0]?.last_website_orders_sync ?? null;
-    snap.last_inbound_shipments_sync = ext.rows[0]?.last_inbound_shipments_sync ?? null;
-    snap.last_inbound_shipments_error = ext.rows[0]?.last_inbound_shipments_error ?? null;
-  } catch (err) {
-    if (!isUndefinedColumnError(err)) throw err;
-  }
-
-  try {
-    const errRes = await pool.query<{ last_website_orders_error: string | null }>(
-      "SELECT last_website_orders_error FROM sync_meta WHERE id = 1",
-    );
-    snap.last_website_orders_error = errRes.rows[0]?.last_website_orders_error ?? null;
-  } catch (err) {
-    if (!isUndefinedColumnError(err)) throw err;
-  }
-
-  return snap;
 }
 
 /**
@@ -368,33 +302,7 @@ export async function syncWebsiteOrdersDirect(): Promise<WebsiteSyncResult> {
       return { ok: false, synced: 0, totalFetched: rawRows.length, lookbackDays, error: msg };
     }
 
-    // Backfill COGS & profit for newly synced website rows without waiting for Python.
-    await pool.query(`
-      INSERT INTO cogs (sku, cogs_price)
-      SELECT DISTINCT base_sku, 0
-      FROM (
-        SELECT CASE
-          WHEN sku ~ ' \\d+$' THEN REGEXP_REPLACE(sku, ' \\d+$', '')
-          WHEN sku ~ '-[A-Za-z]$' THEN REGEXP_REPLACE(sku, '-[A-Za-z]$', '')
-          ELSE sku
-        END AS base_sku
-        FROM orders
-        WHERE sales_channel = 'halte.in'
-      ) sub
-      WHERE base_sku NOT IN (SELECT sku FROM cogs)
-      ON CONFLICT (sku) DO NOTHING
-    `);
-
-    await pool.query(`
-      UPDATE orders o
-      SET cogs_price = c.cogs_price,
-          profit = o.item_price - c.cogs_price - COALESCE(o.shipping_price, 0)
-      FROM cogs c
-      WHERE o.sales_channel = 'halte.in'
-        AND (o.sku = c.sku OR o.sku LIKE c.sku || ' %' OR o.sku LIKE c.sku || '-%')
-        AND (o.cogs_price IS NULL OR o.profit IS NULL)
-    `);
-
+    await backfillOrderCogsAndProfit("halte.in");
     await recordWebsiteSyncSuccess();
     const partialErr = synced < rows.length
       ? `Partial sync: saved ${synced}/${rows.length} website order items`

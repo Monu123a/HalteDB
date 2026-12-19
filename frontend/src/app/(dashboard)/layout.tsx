@@ -202,7 +202,9 @@ export default function DashboardLayout({
   const [syncing, setSyncing] = useState(false);
   const [syncStatus, setSyncStatus] = useState<{
     last_orders_sync: string | null;
+    last_orders_error?: string | null;
     last_inventory_sync: string | null;
+    last_inventory_error?: string | null;
     last_website_orders_sync?: string | null;
     last_website_orders_error?: string | null;
     last_inbound_shipments_sync?: string | null;
@@ -348,6 +350,22 @@ export default function DashboardLayout({
                   <SidebarIcon name="inventoryStatus" className="sidebar-status-icon" />
                   <span>Inbound: {formatSyncTime(syncStatus.last_inbound_shipments_sync || null)}</span>
                 </div>
+                {syncStatus.last_orders_error && (
+                  <div
+                    title={syncStatus.last_orders_error}
+                    style={{ color: "var(--danger)", marginTop: 4 }}
+                  >
+                    Orders sync error: {syncStatus.last_orders_error.slice(0, 48)}
+                  </div>
+                )}
+                {syncStatus.last_inventory_error && (
+                  <div
+                    title={syncStatus.last_inventory_error}
+                    style={{ color: "var(--danger)", marginTop: 4 }}
+                  >
+                    Inventory sync error: {syncStatus.last_inventory_error.slice(0, 48)}
+                  </div>
+                )}
                 {syncStatus.last_website_orders_error && (
                   <div
                     title={syncStatus.last_website_orders_error}

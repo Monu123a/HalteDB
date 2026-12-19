@@ -304,75 +304,99 @@ async def get_sync_meta(session: AsyncSession) -> SyncMeta:
         await session.rollback()
         meta.last_website_orders_error = None
 
+    try:
+        amz_err_result = await session.execute(text("""
+            SELECT last_orders_error, last_inventory_error
+            FROM sync_meta
+            WHERE id = 1
+        """))
+        amz_err_row = amz_err_result.mappings().one()
+        meta.last_orders_error = amz_err_row["last_orders_error"]
+        meta.last_inventory_error = amz_err_row["last_inventory_error"]
+    except Exception:
+        await session.rollback()
+        meta.last_orders_error = None
+        meta.last_inventory_error = None
+
     return meta
 
 
-async def update_orders_sync_time(session: AsyncSession, sync_time: datetime):
-    """Update the last_orders_sync timestamp."""
-    await session.execute(
-        text("UPDATE sync_meta SET last_orders_sync = :t WHERE id = 1"),
-        {"t": sync_time}
-    )
-    await session.commit()
-
-
-async def update_website_orders_sync_time(session: AsyncSession, sync_time: datetime):
-    """Update the last_website_orders_sync timestamp and clear any recorded error."""
+async def _update_sync_timestamp_and_clear_error(
+    session: AsyncSession,
+    time_col: str,
+    err_col: str,
+    sync_time: datetime,
+):
     await session.execute(text("INSERT INTO sync_meta (id) VALUES (1) ON CONFLICT (id) DO NOTHING"))
     try:
         await session.execute(
-            text("""
-                UPDATE sync_meta
-                SET last_website_orders_sync = :t,
-                    last_website_orders_error = NULL
-                WHERE id = 1
-            """),
-            {"t": sync_time}
+            text(f"UPDATE sync_meta SET {time_col} = :t, {err_col} = NULL WHERE id = 1"),
+            {"t": sync_time},
         )
         await session.commit()
     except Exception as exc:
         await session.rollback()
-        if _is_missing_sync_meta_column_error(exc, "last_website_orders_error"):
-            try:
-                await session.execute(
-                    text("UPDATE sync_meta SET last_website_orders_sync = :t WHERE id = 1"),
-                    {"t": sync_time}
-                )
-                await session.commit()
-                return
-            except Exception as inner_exc:
-                await session.rollback()
-                logger.warning(f"Could not update last_website_orders_sync: {inner_exc}")
-                return
+        if _is_missing_sync_meta_column_error(exc, err_col):
+            await session.execute(
+                text(f"UPDATE sync_meta SET {time_col} = :t WHERE id = 1"),
+                {"t": sync_time},
+            )
+            await session.commit()
+            return
+        raise
+
+
+async def _update_sync_error(session: AsyncSession, err_col: str, error: str):
+    await session.execute(text("INSERT INTO sync_meta (id) VALUES (1) ON CONFLICT (id) DO NOTHING"))
+    try:
+        await session.execute(
+            text(f"UPDATE sync_meta SET {err_col} = :error WHERE id = 1"),
+            {"error": (error or f"Unknown {err_col}")[:1000]},
+        )
+        await session.commit()
+    except Exception as exc:
+        await session.rollback()
+        if not _is_missing_sync_meta_column_error(exc, err_col):
+            logger.warning(f"Could not update {err_col}: {exc}")
+
+
+async def update_orders_sync_time(session: AsyncSession, sync_time: datetime):
+    """Update last_orders_sync timestamp and clear any recorded error."""
+    await _update_sync_timestamp_and_clear_error(
+        session, "last_orders_sync", "last_orders_error", sync_time
+    )
+
+
+async def update_orders_sync_error(session: AsyncSession, error: str):
+    """Record why Amazon orders sync failed so the dashboard surfaces it."""
+    await _update_sync_error(session, "last_orders_error", error)
+
+
+async def update_website_orders_sync_time(session: AsyncSession, sync_time: datetime):
+    """Update the last_website_orders_sync timestamp and clear any recorded error."""
+    try:
+        await _update_sync_timestamp_and_clear_error(
+            session, "last_website_orders_sync", "last_website_orders_error", sync_time
+        )
+    except Exception as exc:
         logger.warning(f"Could not update last_website_orders_sync: {exc}")
 
 
 async def update_website_orders_sync_error(session: AsyncSession, error: str):
     """Persist why website order syncing failed so the dashboard can surface it."""
-    await session.execute(text("INSERT INTO sync_meta (id) VALUES (1) ON CONFLICT (id) DO NOTHING"))
-    try:
-        await session.execute(
-            text("""
-                UPDATE sync_meta
-                SET last_website_orders_error = :error
-                WHERE id = 1
-            """),
-            {"error": (error or "Unknown website orders sync error")[:1000]},
-        )
-        await session.commit()
-    except Exception as exc:
-        await session.rollback()
-        if not _is_missing_sync_meta_column_error(exc, "last_website_orders_error"):
-            logger.warning(f"Could not update last_website_orders_error: {exc}")
+    await _update_sync_error(session, "last_website_orders_error", error)
 
 
 async def update_inventory_sync_time(session: AsyncSession, sync_time: datetime):
-    """Update the last_inventory_sync timestamp."""
-    await session.execute(
-        text("UPDATE sync_meta SET last_inventory_sync = :t WHERE id = 1"),
-        {"t": sync_time}
+    """Update last_inventory_sync timestamp and clear any recorded error."""
+    await _update_sync_timestamp_and_clear_error(
+        session, "last_inventory_sync", "last_inventory_error", sync_time
     )
-    await session.commit()
+
+
+async def update_inventory_sync_error(session: AsyncSession, error: str):
+    """Record why Amazon inventory sync failed so the dashboard surfaces it."""
+    await _update_sync_error(session, "last_inventory_error", error)
 
 
 async def update_inbound_shipments_sync_time(session: AsyncSession, sync_time: datetime):

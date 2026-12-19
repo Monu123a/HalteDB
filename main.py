@@ -99,15 +99,14 @@ async def _run_full_sync_job(source: str, already_reserved: bool = False) -> boo
     try:
         async with SessionLocal() as web_session:
             try:
-                await run_website_orders_sync(web_session)
+                await asyncio.wait_for(run_website_orders_sync(web_session), timeout=180.0)
             except Exception:
                 logger.exception("%s Website orders sync failed", source.capitalize())
 
-        async with SessionLocal() as session:
-            try:
-                await run_full_sync(session)
-            except Exception:
-                logger.exception("%s Amazon full sync failed", source.capitalize())
+        try:
+            await asyncio.wait_for(run_full_sync(session_factory=SessionLocal), timeout=2400.0)
+        except Exception:
+            logger.exception("%s Amazon full sync failed", source.capitalize())
 
         return True
     finally:
@@ -121,8 +120,11 @@ async def _scheduled_sync_loop():
     """Runs a full sync every SYNC_INTERVAL seconds. Starts after a 60s delay."""
     await asyncio.sleep(60)  # Wait for server to fully boot
     while True:
-        logger.info(f"⏰ Scheduled sync triggered (every {SYNC_INTERVAL}s)")
-        await _run_full_sync_job("scheduled")
+        try:
+            logger.info(f"⏰ Scheduled sync triggered (every {SYNC_INTERVAL}s)")
+            await _run_full_sync_job("scheduled")
+        except Exception:
+            logger.exception("Unhandled error in scheduled sync loop")
         await asyncio.sleep(SYNC_INTERVAL)
 
 
@@ -203,7 +205,9 @@ async def sync_status(session: AsyncSession = Depends(get_db)):
     meta = await get_sync_meta(session)
     return {
         "last_orders_sync": meta.last_orders_sync.isoformat() if meta.last_orders_sync else None,
+        "last_orders_error": meta.last_orders_error,
         "last_inventory_sync": meta.last_inventory_sync.isoformat() if meta.last_inventory_sync else None,
+        "last_inventory_error": meta.last_inventory_error,
         "last_website_orders_sync": meta.last_website_orders_sync.isoformat() if meta.last_website_orders_sync else None,
         "last_website_orders_error": meta.last_website_orders_error,
         "last_inbound_shipments_sync": meta.last_inbound_shipments_sync.isoformat() if meta.last_inbound_shipments_sync else None,
