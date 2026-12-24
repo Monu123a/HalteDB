@@ -13,23 +13,42 @@ const BACKEND_URL = process.env.BACKEND_URL || "http://localhost:8000";
  * while also triggering the Python backend `/sync-all` job with a 25s wake timeout.
  */
 export async function POST() {
+  const backendConfigured = Boolean(process.env.BACKEND_URL);
   const [websiteResult, amazonResult, backendTrigger] = await Promise.all([
     syncWebsiteOrdersDirect(),
     syncAmazonOrdersDirect(),
     fetch(`${BACKEND_URL}/sync-all`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      signal: AbortSignal.timeout(25_000),
+      // Render free instances take 50s+ to spin up from inactivity
+      signal: AbortSignal.timeout(52_000),
     })
-      .then(async (res) => ({ ok: res.ok, data: await res.json().catch(() => ({})) }))
-      .catch((err) => ({ ok: false, data: { error: err instanceof Error ? err.message : "Backend unreachable" } })),
+      .then(async (res) => {
+        const text = await res.text().catch(() => "");
+        let parsed: Record<string, any> = {};
+        try {
+          parsed = text ? JSON.parse(text) : {};
+        } catch {
+          parsed = {};
+        }
+        return {
+          ok: res.ok,
+          status: res.status,
+          data: res.ok ? parsed : { error: parsed.error || `HTTP ${res.status}` },
+        };
+      })
+      .catch((err) => ({
+        ok: false,
+        status: 0,
+        data: { error: err instanceof Error ? err.message : "Backend unreachable" },
+      })),
   ]);
 
   if (!backendTrigger.ok && !amazonResult.configured) {
-    await recordSyncError(
-      "last_orders_error",
-      "Python backend unreachable; restart Render service or set SP_API_* env vars on Vercel",
-    );
+    const reason = !backendConfigured
+      ? "BACKEND_URL missing on Vercel; set BACKEND_URL=https://haltedb.onrender.com or SP_API_* env vars"
+      : `Python backend error (${backendTrigger.data.error || "unreachable"}); set SP_API_* env vars on Vercel`;
+    await recordSyncError("last_orders_error", reason);
   }
 
   if (!websiteResult.ok && !amazonResult.ok && !backendTrigger.ok) {

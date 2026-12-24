@@ -44,7 +44,7 @@ services:
     plan: free
     schedule: "0 */6 * * *"  # Every 6 hours at minute 0
     buildCommand: pip install -r requirements.txt
-    startCommand: python -c "import httpx, os; r = httpx.post(os.getenv('SELF_BASE_URL', 'https://haltedb-backend.onrender.com') + '/sync-all', timeout=90.0); r.raise_for_status(); print(r.json())"
+    startCommand: python -c "import httpx, os; r = httpx.post(os.getenv('SELF_BASE_URL', 'https://haltedb.onrender.com') + '/sync-all', timeout=90.0); r.raise_for_status(); print(r.json())"
     envVars:
       - key: SELF_BASE_URL
         sync: false
