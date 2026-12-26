@@ -7,41 +7,53 @@ export const maxDuration = 60;
 
 const BACKEND_URL = process.env.BACKEND_URL || "http://localhost:8000";
 
+interface BackendTriggerResult {
+  ok: boolean;
+  status: number;
+  data: {
+    message?: string;
+    error?: string;
+    [key: string]: unknown;
+  };
+}
+
 /**
  * POST /api/sync
  * Syncs website orders and (if SP-API env vars are present) Amazon orders directly,
- * while also triggering the Python backend `/sync-all` job with a 25s wake timeout.
+ * while also triggering the Python backend `/sync-all` job with a 52s wake timeout.
  */
 export async function POST() {
   const backendConfigured = Boolean(process.env.BACKEND_URL);
+  const backendPromise: Promise<BackendTriggerResult> = fetch(`${BACKEND_URL}/sync-all`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    // Render free instances take 50s+ to spin up from inactivity
+    signal: AbortSignal.timeout(52_000),
+  })
+    .then(async (res): Promise<BackendTriggerResult> => {
+      const text = await res.text().catch(() => "");
+      let parsed: BackendTriggerResult["data"] = {};
+      try {
+        parsed = text ? (JSON.parse(text) as BackendTriggerResult["data"]) : {};
+      } catch {
+        parsed = {};
+      }
+      return {
+        ok: res.ok,
+        status: res.status,
+        data: res.ok ? parsed : { error: typeof parsed.error === "string" ? parsed.error : `HTTP ${res.status}` },
+      };
+    })
+    .catch((err): BackendTriggerResult => ({
+      ok: false,
+      status: 0,
+      data: { error: err instanceof Error ? err.message : "Backend unreachable" },
+    }));
+
   const [websiteResult, amazonResult, backendTrigger] = await Promise.all([
     syncWebsiteOrdersDirect(),
     syncAmazonOrdersDirect(),
-    fetch(`${BACKEND_URL}/sync-all`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      // Render free instances take 50s+ to spin up from inactivity
-      signal: AbortSignal.timeout(52_000),
-    })
-      .then(async (res) => {
-        const text = await res.text().catch(() => "");
-        let parsed: Record<string, any> = {};
-        try {
-          parsed = text ? JSON.parse(text) : {};
-        } catch {
-          parsed = {};
-        }
-        return {
-          ok: res.ok,
-          status: res.status,
-          data: res.ok ? parsed : { error: parsed.error || `HTTP ${res.status}` },
-        };
-      })
-      .catch((err) => ({
-        ok: false,
-        status: 0,
-        data: { error: err instanceof Error ? err.message : "Backend unreachable" },
-      })),
+    backendPromise,
   ]);
 
   if (!backendTrigger.ok && !amazonResult.configured) {
